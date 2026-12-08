@@ -1,0 +1,18 @@
+{
+  "name": "rtm191-emulator-demo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Firebase Firestore Emulator demo (before/after security rules) for the authorized/educational 191 Chiang Rai pentest project",
+  "scripts": {
+    "test": "npx -y firebase-tools@15.38.1 emulators:exec --only firestore --project demo-191 \"node --test test/firestore.rules.test.mjs\"",
+    "emu": "npx -y firebase-tools@15.38.1 emulators:start --only firestore,auth --project demo-191",
+    "emu:vuln": "npx -y firebase-tools@15.38.1 -c firebase.vuln.json emulators:start --only firestore,auth --project demo-191",
+    "seed": "node seed.mjs",
+    "attack": "node attack.mjs"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4",
+    "firebase": "^11"
+  }
+}

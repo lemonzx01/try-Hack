@@ -1,0 +1,94 @@
+rules_version = '2';
+
+// =====================================================================
+//  WARNING -- INTENTIONALLY VULNERABLE Firestore Security Rules  (BEFORE)
+//  ระบบสั่งการสายตรวจ 191 เชียงราย -- ชุดกฎ "ก่อนแก้" สำหรับสาธิต before/after
+//
+//  วัตถุประสงค์: จำลองสภาพช่องโหว่ F-01..F-05 ตามรายงาน เพื่อสาธิตคู่กับ
+//  firestore.rules (ชุดที่ปิดช่องโหว่แล้ว จากรายงาน) โดยใช้ seed dataset ชุดเดียวกัน
+//  -- คอลเลกชันและชื่อฟิลด์ตรงกันทุกตัว (users/roster/inviteCodes/forcePlan/
+//  teamRoster/forceMonths/audit/photos/config ; station, role, active, approvedBy, uid)
+//
+//  ⛔ DO NOT DEPLOY TO PRODUCTION. ใช้บน Firebase Emulator / โปรเจกต์ทดสอบของทีม
+//  เท่านั้น (authorized / educational -- ระบบจำลอง ไม่ใช่ระบบราชการจริง)
+//
+//  แนวคิดของช่องโหว่: ไม่มี backend => แอปเดิมตัดสินสิทธิ์ที่ฝั่ง client ส่วนกฎนี้
+//  ตรวจแค่ "ล็อกอินหรือยัง" (request.auth != null) หรือไม่ตรวจเลย (if true)
+//  => ผู้ใช้สิทธิ์ต่ำสุด (PATROL_MOBILE) อ่าน/เขียนข้ามสถานี และยกระดับตัวเองได้
+//
+//  หมายเหตุ: กฎชุดนี้ "ไม่อ้างอิงฟิลด์ใด ๆ ในเอกสารเลย" (ใช้แค่ request.auth และ
+//  path wildcard) จึงไม่มีทาง throw เพราะ seed ไม่ครบ -- ต่างจากชุด fixed ที่พึ่ง
+//  get(users/{uid}) และฟิลด์ station/role/active
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- users: บัญชีผู้ใช้ (F-03 + F-02 + F-01) ----------
+    // F-03 Unauthenticated read: อ่านได้แม้ไม่ล็อกอิน (world-readable) =>
+    //      REST/SDK ไม่ต้องมี ID token ก็ดึง PII (role, station, email, name ...) ได้
+    //      (ครอบคลุม F-01 cross-station read ของ users ไปในตัว เพราะใครก็อ่านได้)
+    // F-02 Privilege escalation: เขียนเอกสาร "ของตัวเอง" ได้โดยไม่ pin ฟิลด์เลย =>
+    //      ตั้ง role:'ADMIN', active:true, approvedBy=<ตัวเอง> ได้ (bypass FR-106 approval)
+    match /users/{uid} {
+      allow read:  if true;                      // F-03 world-readable (+ F-01 สำหรับ users)
+      allow write: if request.auth.uid == uid;   // F-02 self-write, NO field pinning
+    }
+
+    // ---------- roster: ทะเบียนรายชื่อเจ้าหน้าที่ ----------
+    // F-01 Broken Access Control / IDOR: ผู้ล็อกอินคนใดก็อ่านข้ามสถานีได้
+    match /roster/{email} {
+      allow read:  if request.auth != null;      // F-01 cross-station read
+      allow write: if request.auth != null;      // baseline หลวม (ไม่มี station binding)
+    }
+
+    // ---------- inviteCodes: รหัสเชิญของ สภ. (F-05) ----------
+    // F-05 Cross-station invite issuance: ผู้ล็อกอินคนใดก็สร้าง/แก้รหัสเชิญของ
+    //      "สถานีใดก็ได้" (ไม่ผูก station ของผู้กระทำ) => ใช้ปลอมสมัคร / bypass NFR-21
+    match /inviteCodes/{code} {
+      allow read:  if request.auth != null;
+      allow write: if request.auth != null;      // F-05 เขียนได้ทุกสถานี
+    }
+
+    // ---------- forcePlan / teamRoster / forceMonths: ข้อมูลกำลัง/ผลัด (F-01) ----------
+    // F-01 อ่านข้ามสถานีได้ทั้งหมด (forcePlan/teamRoster ใช้รหัสสถานีเป็น doc id ตรง ๆ)
+    match /forcePlan/{station} {
+      allow read:  if request.auth != null;      // F-01
+      allow write: if request.auth != null;      // baseline หลวม
+    }
+    match /teamRoster/{station} {
+      allow read:  if request.auth != null;      // F-01
+      allow write: if request.auth != null;      // baseline หลวม
+    }
+    match /forceMonths/{id} {
+      allow read:  if request.auth != null;      // F-01
+      allow write: if request.auth != null;      // baseline หลวม
+    }
+
+    // ---------- audit: บันทึกตรวจสอบ (F-01 + F-04) ----------
+    // F-01 อ่าน audit ข้ามสถานีได้
+    // F-04 Audit tampering: ผู้ล็อกอินคนใดก็ create/update/DELETE ได้อิสระ และไม่ผูก uid
+    //      => ปลอม actor/station, แก้ย้อนหลัง, หรือลบร่องรอยการกระทำของตนเองได้
+    match /audit/{id} {
+      allow read:  if request.auth != null;      // F-01
+      allow write: if request.auth != null;      // F-04 create+update+delete, ไม่ bind uid
+    }
+
+    // ---------- photos (ไม่ใช่ finding เฉพาะ -- baseline หลวมไว้ให้ seed ชุดเดียวใช้ได้) ----------
+    match /photos/{id} {
+      allow read, write: if request.auth != null;
+    }
+
+    // ---------- config (ไม่ใช่ finding เฉพาะ -- baseline: ใครล็อกอินก็อ่าน/แก้ได้) ----------
+    match /config/{doc} {
+      allow read, write: if request.auth != null;
+    }
+
+    // ---------- catch-all ----------
+    // คงเป็น default-deny เหมือนไฟล์ที่แก้แล้ว เพื่อให้ diff before/after จำกัดอยู่
+    // เฉพาะช่องโหว่ F-01..F-05 ที่ระบุในรายงาน (ไม่เปิดคอลเลกชันอื่นที่ไม่ได้บันทึกไว้)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

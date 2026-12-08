@@ -1,0 +1,132 @@
+rules_version = '2';
+
+// =====================================================================
+//  Firestore Security Rules ที่เสนอให้ใช้ — ระบบสั่งการสายตรวจ 191 เชียงราย
+//  จุดประสงค์: ปิดช่องโหว่ F-01..F-05 ในรายงาน โดยย้ายการตัดสินใจเรื่องสิทธิ์
+//  มาไว้ฝั่งเซิร์ฟเวอร์ (กฎนี้) ที่ผู้ใช้แก้ไม่ได้
+//
+//  ⚠️ หมายเหตุสำหรับเจ้าของระบบ: ชื่อฟิลด์ (เช่น station, role, active, uid)
+//  อิงจากการอ่านโค้ด client โปรดตรวจให้ตรงกับสคีมาจริงก่อน deploy และทดสอบ
+//  ด้วย Firebase Emulator ก่อนขึ้น production
+// =====================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helper functions ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // อ่าน role/station จากเอกสาร users ของผู้ขอ (ผู้ใช้แก้เอกสารนี้เองไม่ได้ -> เชื่อถือได้)
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function myRole()    { return signedIn() ? me().role : ''; }
+    function myStation() { return signedIn() ? me().station : ''; }
+    function isActive()  { return signedIn() && me().active == true; }
+
+    function isAdmin()        { return myRole() == 'ADMIN'; }
+    function isDeputy()       { return myRole() == 'DEPUTY_CMDR'; }   // รอง ผบก. - ทั้งจังหวัด
+    function isDuty20()       { return myRole() == 'DUTY_20'; }
+    function isStationCmd()   { return myRole() == 'STATION_CMD'; }
+    function isProvinceWide() { return isAdmin() || isDeputy() || myRole() == 'CENTER_191'; }
+
+    // ร้อยเวร 20 / ระดับ สภ. จัดการได้เฉพาะ สภ. ตน (NFR-21)
+    function managesStation(station) {
+      return isAdmin() || ((isDuty20() || isStationCmd()) && myStation() == station);
+    }
+    function canReadStation(station) {
+      return isProvinceWide() || (isActive() && myStation() == station);
+    }
+
+    // ตรวจว่าการ update ไม่แตะฟิลด์ต้องห้าม (ใช้ตรึง role/active ฯลฯ ไม่ให้ผู้ใช้ยกระดับตัวเอง)
+    function onlyChanges(allowedKeys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowedKeys);
+    }
+
+    // ---------- users: บัญชีผู้ใช้ (F-01, F-02) ----------
+    match /users/{uid} {
+      // อ่าน: เจ้าของบัญชี, ผู้บริหารระดับจังหวัด, หรือผู้จัดการ สภ. เดียวกัน
+      allow read: if signedIn() && (
+                      request.auth.uid == uid ||
+                      isProvinceWide() ||
+                      ((isDuty20() || isStationCmd()) && myStation() == resource.data.station)
+                  );
+
+      // สร้างบัญชีตนเองครั้งแรก (สมัครด้วยรหัสเชิญ): ต้องเป็น uid ของตัวเอง,
+      // ห้ามตั้ง active=true เอง (ต้องรออนุมัติ FR-106), role ต้องไม่ใช่สิทธิ์สูง
+      allow create: if signedIn()
+                    && request.auth.uid == uid
+                    && request.resource.data.active == false
+                    && request.resource.data.role in ['PATROL_MOBILE']
+                    && request.resource.data.approvedBy == null;
+
+      // เจ้าของแก้ได้เฉพาะฟิลด์ปลอดภัย — ห้ามแตะ role/active/station/approved* (ปิด F-02)
+      allow update: if signedIn() && request.auth.uid == uid
+                    && onlyChanges(['lastLoginAt', 'mustChangePassword', 'phone', 'photoId']);
+
+      // เปลี่ยน role / อนุมัติ / ปิดบัญชี: เฉพาะผู้จัดการ สภ. เดียวกัน หรือ ADMIN
+      allow update: if managesStation(resource.data.station);
+
+      // ห้ามลบบัญชีจาก client (ใช้ soft-delete ผ่าน field แทน)
+      allow delete: if isAdmin();
+    }
+
+    // ---------- roster: ทะเบียนรายชื่อเจ้าหน้าที่ (FR-101) ----------
+    match /roster/{email} {
+      allow read:  if canReadStation(resource.data.station);
+      allow write: if managesStation(request.resource.data.station)
+                   || managesStation(resource.data.station);
+    }
+
+    // ---------- inviteCodes: รหัสเชิญของ สภ. (F-05) ----------
+    match /inviteCodes/{code} {
+      // อ่านรหัสเชิญ (ตอนสมัคร) ต้องล็อกอินก่อน — ปรับตามการใช้งานจริงหากต้องอ่านก่อนมีบัญชี
+      allow read:  if signedIn();
+      allow write: if managesStation(request.resource.data.station)
+                   || managesStation(resource.data.station);
+    }
+
+    // ---------- forcePlan / teamRoster / forceMonths: ข้อมูลกำลัง/ผลัด (คีย์ตาม สภ.) ----------
+    match /forcePlan/{station} {
+      allow read:  if canReadStation(station);
+      allow write: if managesStation(station);
+    }
+    match /teamRoster/{station} {
+      allow read:  if canReadStation(station);
+      allow write: if managesStation(station);
+    }
+    match /forceMonths/{id} {
+      allow read:  if canReadStation(resource.data.station);
+      allow write: if managesStation(request.resource.data.station);
+    }
+
+    // ---------- audit: บันทึกตรวจสอบ เขียนครั้งเดียว ห้ามแก้/ลบ (F-04) ----------
+    match /audit/{id} {
+      allow read:   if isProvinceWide()
+                    || ((isDuty20() || isStationCmd()) && myStation() == resource.data.station);
+      allow create: if signedIn()
+                    && request.resource.data.uid == request.auth.uid;   // ปลอม actor ไม่ได้
+      allow update, delete: if false;                                   // ห้ามแก้/ลบเด็ดขาด
+    }
+
+    // ---------- photos ----------
+    match /photos/{id} {
+      allow read:  if signedIn();
+      allow write: if signedIn() && request.resource.data.uid == request.auth.uid;
+    }
+
+    // ---------- config: ค่าตั้งระบบ อ่านได้ทุกคนที่ล็อกอิน แก้ได้เฉพาะ ADMIN ----------
+    match /config/{doc} {
+      allow read:  if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // ---------- ปฏิเสธทุกอย่างที่ไม่ได้ระบุไว้ (default deny) ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
